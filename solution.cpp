@@ -81,31 +81,56 @@ int main() {
 
     vector<bool> C_free(K, true);
     bool E_free = true;
-    vector<int> active_requests_on_C(K, 0); // Used for load balancing and congestion control
-    vector<Request> requests(2005); // Max R <= 2000
+    vector<int> active_requests_on_C(K, 0);
+    vector<Request> requests(2005);
     int max_rid = -1;
+
+    // --- State Counters for O(1) Heuristic Evaluations (Avoids TLE) ---
+    vector<int> ready_d_pre_count(K, 0);
+    vector<int> ready_d_proc_count(K, 0);
+    vector<int> wait_d_up_count(K, 0);
+    vector<int> imminent_d_proc_count(K, 0); // Tracks requests moving through the pipeline towards D PROC
+
+    auto set_state = [&](int rid, State new_state) {
+        Request& req = requests[rid];
+        // Remove from old state counts
+        if (req.remote_id != -1) {
+            int k = req.remote_id;
+            State s = req.state;
+            if (s == State::READY_D_PRE) ready_d_pre_count[k]--;
+            if (s == State::READY_D_PROC) ready_d_proc_count[k]--;
+            if (s == State::WAIT_D_UP) wait_d_up_count[k]--;
+            if (s == State::WAIT_P_DOWN || s == State::READY_P_POST || s == State::READY_D_PRE || s == State::WAIT_D_UP) imminent_d_proc_count[k]--;
+        }
+        
+        req.state = new_state;
+        
+        // Add to new state counts
+        if (req.remote_id != -1) {
+            int k = req.remote_id;
+            State s = req.state;
+            if (s == State::READY_D_PRE) ready_d_pre_count[k]++;
+            if (s == State::READY_D_PROC) ready_d_proc_count[k]++;
+            if (s == State::WAIT_D_UP) wait_d_up_count[k]++;
+            if (s == State::WAIT_P_DOWN || s == State::READY_P_POST || s == State::READY_D_PRE || s == State::WAIT_D_UP) imminent_d_proc_count[k]++;
+        }
+    };
 
     // --- Advanced Heuristics Initialization ---
     // 1. Dynamic Max Active Requests (Load Control based on Task-Time Table)
-    // We want enough requests in the pipeline to consistently form optimal decode batches, 
-    // plus a 50% buffer to account for requests currently in transfer or prefill states.
     int MAX_ACTIVE_PER_C = max(8, (int)(best_bs * 1.5));
     
     // 2. Principled Chunking Size Calculation
-    // Target chunk time roughly equals the optimal decode batch time to ensure smooth preemption.
-    // This perfectly balances prefill progression without starving decode iterations.
-    int chunk_size = num_layers; 
+    int optimal_small_chunk_size = num_layers; 
     if (p_proc_1 > 0) {
         double target_chunk_time = best_d_proc_time + S;
-        // Only chunk if the scheduling overhead S is acceptable (e.g. less than 25% of a full prefill)
         if (S < p_proc_1 / 4.0) {
-            chunk_size = max(1, (int)round(num_layers * target_chunk_time / (p_proc_1 + S)));
-            chunk_size = min(chunk_size, num_layers);
+            optimal_small_chunk_size = max(1, (int)round(num_layers * target_chunk_time / (p_proc_1 + S)));
+            optimal_small_chunk_size = min(optimal_small_chunk_size, num_layers);
         }
     }
 
     // 3. Link Congestion Control
-    // Tracks massive P PRE data transfers in flight on the UP link.
     int pending_p_up_transfers = 0;
 
     // Main Interaction Loop
@@ -137,24 +162,23 @@ int main() {
                     if (step == "PRE") {
                         int remote, rid; double dur;
                         cin >> remote >> rid >> dur;
-                        requests[rid].state = State::WAIT_P_UP;
+                        set_state(rid, State::WAIT_P_UP);
                         E_free = true;
                     } else if (step == "PROC") {
                         int ls, le, remote, rid; double dur;
                         cin >> ls >> le >> remote >> rid >> dur;
                         if (le == num_layers) {
-                            requests[rid].state = State::WAIT_P_DOWN;
+                            set_state(rid, State::WAIT_P_DOWN);
                         } else {
-                            // Chunking: queue up next chunk
-                            requests[rid].state = State::READY_P_PROC;
+                            set_state(rid, State::READY_P_PROC);
                             requests[rid].next_ls = le;
                         }
-                        int s_idx = stoi(server.substr(1)); // "C0" -> 0
+                        int s_idx = stoi(server.substr(1));
                         C_free[s_idx] = true;
                     } else if (step == "POST") {
                         int remote, rid; double dur;
                         cin >> remote >> rid >> dur;
-                        requests[rid].state = State::READY_D_PRE;
+                        set_state(rid, State::READY_D_PRE);
                         E_free = true;
                     }
                 } else if (task_type == "D") {
@@ -165,7 +189,7 @@ int main() {
                         cin >> minus_one >> m;
                         for (int j = 0; j < m; ++j) {
                             int rid; cin >> rid;
-                            requests[rid].state = State::WAIT_D_UP;
+                            set_state(rid, State::WAIT_D_UP);
                         }
                         double dur; cin >> dur;
                         E_free = true;
@@ -174,7 +198,7 @@ int main() {
                         cin >> remote >> m;
                         for (int j = 0; j < m; ++j) {
                             int rid; cin >> rid;
-                            requests[rid].state = State::WAIT_D_DOWN;
+                            set_state(rid, State::WAIT_D_DOWN);
                         }
                         double dur; cin >> dur;
                         int s_idx = stoi(server.substr(1));
@@ -184,9 +208,8 @@ int main() {
                         cin >> minus_one >> m;
                         for (int j = 0; j < m; ++j) {
                             int rid; cin >> rid;
-                            // Only reset to READY_D_PRE if it's not the final step
                             if (requests[rid].state != State::FINISHED) {
-                                requests[rid].state = State::READY_D_PRE;
+                                set_state(rid, State::READY_D_PRE);
                             }
                         }
                         double dur; cin >> dur;
@@ -196,23 +219,22 @@ int main() {
             } else if (type == "XDN") {
                 string dir, remote_str, size_str, stage;
                 int m;
-                // Parse transfers. `size_str` is ignored safely since we rely on state alone.
                 cin >> dir >> remote_str >> size_str >> stage >> m;
                 if (stage == "PRE") {
                     int rid; cin >> rid;
                     if (dir == "UP") {
-                        requests[rid].state = State::READY_P_PROC;
-                        pending_p_up_transfers--; // Massive prefill transfer left the UP link
+                        set_state(rid, State::READY_P_PROC);
+                        pending_p_up_transfers--;
                     } else {
-                        requests[rid].state = State::READY_P_POST;
+                        set_state(rid, State::READY_P_POST);
                     }
                 } else if (stage == "DEC") {
                     for(int j = 0; j < m; ++j) {
                         int rid; cin >> rid;
                         if (dir == "UP") {
-                            requests[rid].state = State::READY_D_PROC;
+                            set_state(rid, State::READY_D_PROC);
                         } else {
-                            requests[rid].state = State::READY_D_POST;
+                            set_state(rid, State::READY_D_POST);
                         }
                     }
                 }
@@ -222,9 +244,8 @@ int main() {
             }
         }
         
-        // Process FIN events strictly after TDN/XDN to guarantee state convergence
         for (int rid : fin_events) {
-            requests[rid].state = State::FINISHED;
+            set_state(rid, State::FINISHED);
             active_requests_on_C[requests[rid].remote_id]--;
         }
         
@@ -232,12 +253,6 @@ int main() {
         
         // Phase 2: Scheduling Heuristics
         
-        // Local Edge Computer (E) Task Priorities
-        // 1. D POST (Tokens out faster -> better TDR/TPOT)
-        // 2. P POST (Unlocks requests for D PRE batching)
-        // 3. D PRE (Issues batches of decode work to remotes)
-        // 4. P PRE (Only when link congestion allows)
-
         if (E_free) {
             // Priority 1: D POST (Maximal Batching)
             vector<int> d_post_ready;
@@ -251,7 +266,7 @@ int main() {
                 cmd << "E D POST -1 " << d_post_ready.size();
                 for (int rid : d_post_ready) {
                     cmd << " " << rid;
-                    requests[rid].state = State::ASSIGNED;
+                    set_state(rid, State::ASSIGNED);
                 }
                 commands.push_back(cmd.str());
                 E_free = false;
@@ -270,34 +285,48 @@ int main() {
             if (best_rid != -1) {
                 stringstream cmd;
                 cmd << "E P POST " << requests[best_rid].remote_id << " " << best_rid;
-                requests[best_rid].state = State::ASSIGNED;
+                set_state(best_rid, State::ASSIGNED);
                 commands.push_back(cmd.str());
                 E_free = false;
             }
         }
 
         if (E_free) {
-            // Priority 3: D PRE (Maximal Batching)
-            vector<int> d_pre_ready;
-            for (int i = 0; i <= max_rid; ++i) {
-                if (requests[i].state == State::READY_D_PRE) {
-                    d_pre_ready.push_back(i);
+            // Priority 3: D PRE (Double-Buffering Grouping Heuristic)
+            // Wait to batch D PRE data on E, releasing it EXACTLY when the GPU queue empties.
+            bool should_issue_d_pre = false;
+            for (int k = 0; k < K; ++k) {
+                if (ready_d_pre_count[k] > 0) {
+                    bool c_needs_work = C_free[k] || (ready_d_proc_count[k] == 0 && wait_d_up_count[k] == 0);
+                    if (c_needs_work || ready_d_pre_count[k] >= best_bs) {
+                        should_issue_d_pre = true;
+                        break;
+                    }
                 }
             }
-            if (!d_pre_ready.empty()) {
-                stringstream cmd;
-                cmd << "E D PRE -1 " << d_pre_ready.size();
-                for (int rid : d_pre_ready) {
-                    cmd << " " << rid;
-                    requests[rid].state = State::ASSIGNED;
+
+            if (should_issue_d_pre) {
+                vector<int> d_pre_ready;
+                for (int i = 0; i <= max_rid; ++i) {
+                    if (requests[i].state == State::READY_D_PRE) {
+                        d_pre_ready.push_back(i);
+                    }
                 }
-                commands.push_back(cmd.str());
-                E_free = false;
+                if (!d_pre_ready.empty()) {
+                    stringstream cmd;
+                    cmd << "E D PRE -1 " << d_pre_ready.size();
+                    for (int rid : d_pre_ready) {
+                        cmd << " " << rid;
+                        set_state(rid, State::ASSIGNED);
+                    }
+                    commands.push_back(cmd.str());
+                    E_free = false;
+                }
             }
         }
 
         if (E_free) {
-            // Priority 4: P PRE (Controlled Ingestion)
+            // Priority 4: P PRE (Strict UP-Link Congestion Control)
             int best_rid = -1;
             for (int i = 0; i <= max_rid; ++i) {
                 if (requests[i].state == State::ARRIVED) {
@@ -314,26 +343,20 @@ int main() {
                         best_c = i;
                     }
                 }
-                // Congestion Control: Limit active requests AND strictly limit UP link P PRE queue.
-                // Keeping pending_p_up_transfers < 2 ensures the UP link is never jammed with massive prefill data,
-                // allowing tiny latency-sensitive D PRE transfers to slip through rapidly.
-                if (min_load < MAX_ACTIVE_PER_C && pending_p_up_transfers < 2) {
+                // Only send new massive prefill payloads if the UP link is clear of them.
+                if (min_load < MAX_ACTIVE_PER_C && pending_p_up_transfers < 1) {
                     requests[best_rid].remote_id = best_c;
                     active_requests_on_C[best_c]++;
                     
                     stringstream cmd;
                     cmd << "E P PRE " << best_c << " " << best_rid;
-                    requests[best_rid].state = State::ASSIGNED;
+                    set_state(best_rid, State::ASSIGNED);
                     commands.push_back(cmd.str());
                     E_free = false;
-                    pending_p_up_transfers++; // Task enters the UP link pipeline
+                    pending_p_up_transfers++; 
                 }
             }
         }
-
-        // Remote Clouds (C0...CK) Task Priorities
-        // 1. D PROC (Produces iteration tokens, highest preemptive priority)
-        // 2. P PROC (Processed in chunks to allow D PROC preemption)
         
         for (int k = 0; k < K; ++k) {
             if (C_free[k]) {
@@ -349,14 +372,14 @@ int main() {
                     cmd << "C" << k << " D PROC " << k << " " << d_proc_ready.size();
                     for (int rid : d_proc_ready) {
                         cmd << " " << rid;
-                        requests[rid].state = State::ASSIGNED;
+                        set_state(rid, State::ASSIGNED);
                     }
                     commands.push_back(cmd.str());
                     C_free[k] = false;
-                    continue; // Done scheduling for Ck
+                    continue; 
                 }
                 
-                // Priority 2: P PROC (With calculated chunking sizes)
+                // Priority 2: P PROC (Dynamic Chunking Preemption)
                 int best_rid = -1;
                 for (int i = 0; i <= max_rid; ++i) {
                     if (requests[i].remote_id == k && requests[i].state == State::READY_P_PROC) {
@@ -367,9 +390,17 @@ int main() {
                 if (best_rid != -1) {
                     stringstream cmd;
                     int ls = requests[best_rid].next_ls;
-                    int le = min(num_layers, ls + chunk_size);
+                    int le = num_layers;
+                    
+                    // If D PROC work is currently flowing through the network towards this GPU,
+                    // we down-size the prefill chunk so the GPU becomes free right as the data arrives.
+                    bool d_proc_imminent = (imminent_d_proc_count[k] > 0);
+                    if (d_proc_imminent && optimal_small_chunk_size < num_layers) {
+                        le = min(num_layers, ls + optimal_small_chunk_size);
+                    }
+                    
                     cmd << "C" << k << " P PROC " << ls << " " << le << " " << k << " " << best_rid;
-                    requests[best_rid].state = State::ASSIGNED;
+                    set_state(best_rid, State::ASSIGNED);
                     commands.push_back(cmd.str());
                     C_free[k] = false;
                 }
