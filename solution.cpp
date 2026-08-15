@@ -33,6 +33,11 @@ struct Request {
     int next_ls = 0; // Tracks layer chunking progress
 };
 
+struct TableRow {
+    int bs;
+    double p_pre, p_proc, p_post, d_pre, d_proc, d_post;
+};
+
 int main() {
     // Fast I/O is critical for the maximum 2e6 frames
     ios::sync_with_stdio(false);
@@ -51,13 +56,28 @@ int main() {
 
     int N;
     cin >> N;
+    vector<TableRow> table(N);
+    int best_bs = 1;
+    double best_d_proc_time = 0;
+    double max_tp = 0;
+    double p_proc_1 = 0;
+
     for (int i = 0; i < N; ++i) {
-        int bs;
-        double p_pre, p_proc, p_post, d_pre, d_proc, d_post;
-        cin >> bs >> p_pre >> p_proc >> p_post >> d_pre >> d_proc >> d_post;
-        // The table can be used for more advanced ML-based latency prediction.
-        // For our heuristics, greedy + link limits is highly effective.
+        cin >> table[i].bs >> table[i].p_pre >> table[i].p_proc >> table[i].p_post >> table[i].d_pre >> table[i].d_proc >> table[i].d_post;
+        
+        if (table[i].bs == 1) {
+            p_proc_1 = table[i].p_proc;
+        }
+
+        // Calculate theoretical throughput (tokens/ms) for this batch size
+        double tp = table[i].bs / (table[i].d_proc + S);
+        if (tp > max_tp) {
+            max_tp = tp;
+            best_bs = table[i].bs;
+            best_d_proc_time = table[i].d_proc;
+        }
     }
+    if (p_proc_1 == 0 && N > 0) p_proc_1 = table[0].p_proc;
 
     vector<bool> C_free(K, true);
     bool E_free = true;
@@ -65,20 +85,28 @@ int main() {
     vector<Request> requests(2005); // Max R <= 2000
     int max_rid = -1;
 
-    // --- Heuristics Initialization ---
-    // 1. Smart Chunking: Balances scheduling overhead (S) vs decode preemption benefits.
-    // Chunking allows remote servers to process output tokens (D PROC) while P PROC is ongoing.
+    // --- Advanced Heuristics Initialization ---
+    // 1. Dynamic Max Active Requests (Load Control based on Task-Time Table)
+    // We want enough requests in the pipeline to consistently form optimal decode batches, 
+    // plus a 50% buffer to account for requests currently in transfer or prefill states.
+    int MAX_ACTIVE_PER_C = max(8, (int)(best_bs * 1.5));
+    
+    // 2. Principled Chunking Size Calculation
+    // Target chunk time roughly equals the optimal decode batch time to ensure smooth preemption.
+    // This perfectly balances prefill progression without starving decode iterations.
     int chunk_size = num_layers; 
-    if (S <= 2.0 && num_layers >= 4) {
-        chunk_size = num_layers / 4;
-    } else if (S <= 5.0 && num_layers >= 2) {
-        chunk_size = num_layers / 2;
+    if (p_proc_1 > 0) {
+        double target_chunk_time = best_d_proc_time + S;
+        // Only chunk if the scheduling overhead S is acceptable (e.g. less than 25% of a full prefill)
+        if (S < p_proc_1 / 4.0) {
+            chunk_size = max(1, (int)round(num_layers * target_chunk_time / (p_proc_1 + S)));
+            chunk_size = min(chunk_size, num_layers);
+        }
     }
-    if (chunk_size == 0) chunk_size = 1;
 
-    // 2. Link Congestion Control: Max active requests per remote computer.
-    // Prevents flooding the UP/DOWN links with P PRE transfers which would starve D PRE transfers.
-    int MAX_ACTIVE_PER_C = 16; 
+    // 3. Link Congestion Control
+    // Tracks massive P PRE data transfers in flight on the UP link.
+    int pending_p_up_transfers = 0;
 
     // Main Interaction Loop
     while (true) {
@@ -174,6 +202,7 @@ int main() {
                     int rid; cin >> rid;
                     if (dir == "UP") {
                         requests[rid].state = State::READY_P_PROC;
+                        pending_p_up_transfers--; // Massive prefill transfer left the UP link
                     } else {
                         requests[rid].state = State::READY_P_POST;
                     }
@@ -285,8 +314,10 @@ int main() {
                         best_c = i;
                     }
                 }
-                // Avoid starting new requests if the remote computer pipeline is highly loaded
-                if (min_load < MAX_ACTIVE_PER_C) {
+                // Congestion Control: Limit active requests AND strictly limit UP link P PRE queue.
+                // Keeping pending_p_up_transfers < 2 ensures the UP link is never jammed with massive prefill data,
+                // allowing tiny latency-sensitive D PRE transfers to slip through rapidly.
+                if (min_load < MAX_ACTIVE_PER_C && pending_p_up_transfers < 2) {
                     requests[best_rid].remote_id = best_c;
                     active_requests_on_C[best_c]++;
                     
@@ -295,6 +326,7 @@ int main() {
                     requests[best_rid].state = State::ASSIGNED;
                     commands.push_back(cmd.str());
                     E_free = false;
+                    pending_p_up_transfers++; // Task enters the UP link pipeline
                 }
             }
         }
